@@ -1,0 +1,7 @@
+WBot Assistant 0.11.1
+
+首次运行示例（Windows x64）
+- 完整解压 WBotAssistant-windows-x64.zip 并启动 WBotAssistant.exe。
+- 从本页下载 assistant-demo-0.11.1.wbot.zip，保留 ZIP 格式，在“我的自动化”点击“导入”。
+- 选择 assistant-demo 并运行，把 name（问候对象）改为“小王”，在运行记录的日志和结果中查看“你好，小王”。
+- 示例已包含独立 Python 和 WBot SDK。可将同一个示例包上传到支持完整环境包的 OC 并部署到执行设备。

@@ -59,6 +59,14 @@ jobs:
         run: python build_assistant.py --distpath dist/assistant-release --release-notes "docs/releases/assistant-$env:ASSISTANT_VERSION.txt"
       - name: Verify real upgrade and rollback
         run: python tools/verify_assistant_updates.py dist/assistant-release/WBotAssistant
+      - name: Build wheels for the first-run example
+        run: python -m pip wheel . --wheel-dir build/first-run-wheels
+      - name: Build the greeting flow with its own Python and SDK
+        run: python tools/build_first_run.py build/first-run-wheels dist/assistant-release
+      - name: Run the example in the packaged Assistant
+        shell: pwsh
+        run: |
+          & dist/assistant-release/WBotAssistant/python/python.exe -I -B -X utf8 tools/verify_first_run.py "dist/assistant-release/assistant-demo-$env:ASSISTANT_VERSION.wbot.zip"
       - name: Verify shipped flow environments and OC transfer
         shell: pwsh
         run: |
@@ -70,6 +78,7 @@ jobs:
           path: |
             dist/assistant-release/WBotAssistant-windows-x64.zip
             dist/assistant-release/assistant-update.json
+            dist/assistant-release/assistant-demo-*.wbot.zip
           if-no-files-found: error
 
   publish:
@@ -110,6 +119,7 @@ jobs:
         run: |
           gh release create "$RELEASE_TAG" \
             release/WBotAssistant-windows-x64.zip release/assistant-update.json \
+            "release/assistant-demo-${RELEASE_TAG#assistant-v}.wbot.zip" \
             --verify-tag --draft --latest=false \
             --title "WBot Assistant ${RELEASE_TAG#assistant-v}" --notes-file release-notes.txt
           gh release edit "$RELEASE_TAG" --draft=false --latest=false

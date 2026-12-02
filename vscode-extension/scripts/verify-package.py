@@ -27,6 +27,9 @@ def main():
     checked = 0
     with zipfile.ZipFile(package) as archive:
         names = set(archive.namelist())
+        assert {name for name in names if name.startswith('extension/assets/') and not name.endswith('/')} == {
+            'extension/assets/marketplace-icon.png', 'extension/assets/wbot.svg'
+        }, 'VSIX 资源目录与发布清单不符'
         assert not any('/node_modules/' in name or '/test/' in name or name.endswith('.sqlite3') for name in names)
         manifest = json.loads(archive.read('extension/package.json'))
         assert manifest['capabilities']['untrustedWorkspaces']['supported'] is False

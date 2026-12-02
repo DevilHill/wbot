@@ -41,6 +41,26 @@ test('发布只使用正确目标的凭据，收到对应版本回执后完成�
  await assert.rejects(send(origin,'/redirect'),/重定向/);
  await assert.rejects(publishAssistant(directory,{...built,manifest:{...manifest,version:'2.0.0'}}),/不匹配/);
 });
+test('上传回执丢失后按已发送文件摘要核对，无需再次上传',async t=>{
+ const dir=await fs.mkdtemp(path.join(os.tmpdir(),'wbot-upload-'));t.after(()=>fs.rm(dir,{recursive:true,force:true}));
+ const file=path.join(dir,'bundle.zip'), bytes=Buffer.from('flow archive'), manifest={name:'flow',version:'1.0'};
+ await fs.writeFile(file,bytes);
+ const saved={id:'flow@1.0',manifest,size_bytes:bytes.length,sha256:require('node:crypto').createHash('sha256').update(bytes).digest('hex')};
+ let uploads=0, lookups=0;
+ const server=http.createServer((req,res)=>{
+   if(req.url.endsWith('/login')){res.setHeader('Set-Cookie','wbot_session=s; HttpOnly');res.end('{"data":{"token":"csrf","permissions":["packages.manage"]}}');}
+   else if(req.url.endsWith('/packages')){req.resume();req.on('end',()=>{uploads++;req.socket.destroy();});}
+   else if(req.url.endsWith('/state')){lookups++;res.end(JSON.stringify({data:{packages:[saved]}}));}
+   else res.end('{"data":{}}');
+ });
+ await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));t.after(()=>{server.closeAllConnections();server.close();});
+ const origin=`http://127.0.0.1:${server.address().port}`, progress=[];
+ assert.equal((await publishOC(origin,{}, {path:file,manifest},{onProgress:n=>progress.push(n)})).id,saved.id);
+ assert.equal(progress.at(-1),bytes.length);
+ saved.sha256='different';
+ await assert.rejects(publishOC(origin,{}, {path:file,manifest}),/核对/);
+ assert.equal(uploads,2);assert.equal(lookups,2);
+});
 test('真实 Assistant 接收发布，重复版本回执一致且不会自动运行',async t=>{
  const {startSharedFixture}=require('./shared-fixture');
  const {runProjectCommand}=require('../src/project');

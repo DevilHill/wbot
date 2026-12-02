@@ -1,0 +1,10 @@
+WBot Assistant 0.12.0
+
+从 OC 下载和校验流程包期间，Assistant 会持续发送心跳并接收停止指令。新版 OC 的作业详情可查看准备阶段和下载进度。启动流程前，Assistant 会再次确认设备授权、任务归属和停止状态。
+
+运行中的流程继续使用流程包自带的 Python 环境和依赖。设备重连后，Assistant 会核对此前领取的任务，已核实中断的任务不会重新启动。
+
+首次运行示例（Windows x64）
+- 完整解压 WBotAssistant-windows-x64.zip 并启动 WBotAssistant.exe。
+- 下载 assistant-demo-0.12.0.wbot.zip，在“我的自动化”中直接导入 ZIP。
+- 运行 assistant-demo，将 name 改为“小王”，在运行记录中查看问候结果。

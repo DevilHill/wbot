@@ -106,9 +106,9 @@ class AssistantOcIntegrationTests(unittest.TestCase):
         self.approve()
         remote = self.dispatch()
         original = GatewayClient.download
-        def revoke_before_download(client, command, destination, stop):
+        def revoke_before_download(client, command, destination, stop, **options):
             self.oc.agents.decide(self.device_id, 'revoke')
-            return original(client, command, destination, stop)
+            return original(client, command, destination, stop, **options)
         with patch.object(GatewayClient, 'download', revoke_before_download):
             self.connection.synchronize()
         self.connection.synchronize()
@@ -128,12 +128,114 @@ class AssistantOcIntegrationTests(unittest.TestCase):
         self.connection.synchronize()
         self.assertEqual(self.oc.get_job(remote['id'])['state'], 'stopped')
 
+    def test_stop_during_slow_download_keeps_legacy_heartbeats_and_never_launches(self):
+        self.approve()
+        remote = self.dispatch()
+        polls = []
+        cancelled = threading.Event()
+        original_poll = self.oc.agents.poll
+
+        def wait_for_cancel(_client, _command, _destination, stop, **_options):
+            if not stop.wait(5):
+                raise AssertionError('下载期间未收到停止信号')
+            cancelled.set()
+            raise InterruptedError('已停止下载')
+
+        def stop_after_heartbeats(device, body):
+            if body.get('active_job_id') == remote['id']:
+                polls.append(body.copy())
+                if len(polls) == 3:
+                    self.oc.stop_job(remote['id'])
+            return original_poll(device, body)
+
+        with patch('app.assistant.connection.POLL_INTERVAL', .03), \
+                patch.object(GatewayClient, 'download', wait_for_cancel), \
+                patch.object(self.oc.agents, 'poll', stop_after_heartbeats):
+            self.connection.synchronize()
+        self.assertTrue(cancelled.is_set())
+        self.assertEqual(polls, [{'active_job_id': remote['id'], 'busy': True}] * 3)
+        self.connection.synchronize()
+        self.assertEqual(self.oc.get_job(remote['id'])['state'], 'stopped')
+        self.assertEqual(self.execution.list_jobs(), [])
+
+    def test_capable_oc_gets_progress_and_stop_during_verification_prevents_submit(self):
+        self.approve()
+        remote = self.dispatch()
+        phases = []
+        release_download = threading.Event()
+        release_install = threading.Event()
+        original_poll = self.oc.agents.poll
+        original_install = self.execution.install_package
+
+        def slow_download(client, command, destination, stop, *, on_progress):
+            on_progress(1)
+            if not release_download.wait(5):
+                raise AssertionError('没有收到下载进度')
+            return download(client, command, destination, stop, on_progress=on_progress)
+
+        def slow_install(archive):
+            if not release_install.wait(5):
+                raise AssertionError('没有收到校验进度')
+            return original_install(archive)
+
+        def poll_with_progress(device, body):
+            update = body.pop('prepare_progress', None)
+            if update:
+                self.assertEqual(body['active_job_id'], remote['id'])
+                phases.append(update)
+                if update['stage'] == 'downloading' and update['received'] == 1:
+                    release_download.set()
+                if update['stage'] == 'verifying':
+                    release_install.set()
+                if update['stage'] == 'ready':
+                    self.oc.stop_job(remote['id'])
+            return dict(original_poll(device, body), supports_preparation_progress=True)
+
+        download = GatewayClient.download
+        with patch('app.assistant.connection.POLL_INTERVAL', .03), \
+                patch.object(GatewayClient, 'download', slow_download), \
+                patch.object(self.execution, 'install_package', slow_install), \
+                patch.object(self.oc.agents, 'poll', poll_with_progress):
+            self.connection.synchronize()
+        stages = [item['stage'] for item in phases]
+        self.assertIn('verifying', stages)
+        self.assertEqual(stages[-1], 'ready')
+        self.connection.synchronize()
+        self.assertEqual(self.oc.get_job(remote['id'])['state'], 'stopped')
+        self.assertFalse(self.execution.list_jobs())
+
+    def test_shutdown_during_download_recovers_stop_from_oc_without_launch(self):
+        self.approve()
+        remote = self.dispatch()
+        started = threading.Event()
+
+        def delayed_download(_client, _command, _destination, stop, **_options):
+            started.set()
+            if not stop.wait(5):
+                raise AssertionError('关闭后台后下载未退出')
+            raise InterruptedError('后台已关闭')
+
+        with patch('app.assistant.connection.POLL_INTERVAL', .03), \
+                patch.object(GatewayClient, 'download', delayed_download):
+            self.connection.start()
+            self.assertTrue(started.wait(3))
+            self.connection.close()
+        journal = self.connection.store.unfinished_job(self.device_id)
+        self.assertFalse(journal['failure'])
+        self.assertFalse(self.execution.list_jobs())
+        self.oc.stop_job(remote['id'])
+        self.connection = ConnectionService(self.root / 'assistant', self.execution)
+        self.connection.synchronize()
+        self.connection.synchronize()
+        self.assertEqual(self.oc.get_job(remote['id'])['state'], 'stopped')
+        self.assertFalse(self.execution.list_jobs())
+
     def test_corrupt_download_hash_prevents_install_and_execution(self):
         self.approve()
         remote = self.dispatch()
         original = GatewayClient.download
-        def corrupt_expected_hash(client, command, destination, stop):
-            return original(client, dict(command, package_sha256='0' * 64), destination, stop)
+        def corrupt_expected_hash(client, command, destination, stop, **options):
+            return original(client, dict(command, package_sha256='0' * 64), destination, stop, **options)
         with patch.object(GatewayClient, 'download', corrupt_expected_hash):
             self.connection.synchronize()
         self.connection.synchronize()
@@ -170,6 +272,26 @@ class AssistantOcIntegrationTests(unittest.TestCase):
         self.connection.synchronize()
         self.connection.synchronize()
         self.assertEqual(self.execution.list_jobs(), [])
+        self.assertEqual(self.oc.get_job(remote['id'])['state'], 'stopped')
+
+    def test_stop_after_lost_submit_receipt_stops_the_existing_local_job(self):
+        self.approve()
+        remote = self.dispatch('import time\ntime.sleep(30)\n')
+        save = self.connection.store.save_job
+
+        def lose_receipt(journal):
+            if journal['assistant_job_id']:
+                raise OSError('连接记录还未写入')
+            save(journal)
+
+        with patch.object(self.connection.store, 'save_job', lose_receipt), self.assertRaises(OSError):
+            self.connection.synchronize()
+        local = self.wait_local('running')
+        self.oc.stop_job(remote['id'])
+        self.connection.synchronize()
+        self.connection.synchronize()
+        self.assertEqual(self.execution.get_job(local['id'])['state'], 'stopped')
+        self.assertEqual(self.oc.get_job(remote['id'])['assistant_job_id'], local['id'])
         self.assertEqual(self.oc.get_job(remote['id'])['state'], 'stopped')
 
     def test_rebinding_after_revocation_still_reports_finished_old_task(self):

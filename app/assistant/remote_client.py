@@ -102,14 +102,15 @@ class GatewayClient:
                 raise GatewayError('OC 返回的绑定数据无效')
         return payload
 
-    def download(self, command, destination, stop):
+    def download(self, command, destination, stop, *, on_progress=None):
         endpoint = '/api/agent/jobs/' + command['id'] + '/package'
         if command.get('package_url') != endpoint:
             raise ValueError('OC 发布包地址与当前作业不匹配')
         expected_size = command.get('package_size')
         if type(expected_size) is not int or not 0 < expected_size <= MAX_ARCHIVE_BYTES:
             raise ValueError('OC 发布包大小无效或超过 516 MiB')
-        self.download_file(endpoint, destination, expected_size, command.get('package_sha256'), stop, timeout=600)
+        self.download_file(endpoint, destination, expected_size, command.get('package_sha256'), stop,
+                           timeout=600, on_progress=on_progress)
 
     def download_file(self, endpoint, destination, expected_size, expected_digest, stop, *, timeout=120, on_progress=None):
         digest = hashlib.sha256()

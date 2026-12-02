@@ -37,9 +37,20 @@ function createPublishCommands({vscode,context,runtime,pythonExecutable,connecti
       const history=context.globalState.get('wbot.publications',[]);await context.globalState.update('wbot.publications',[record,...history].slice(0,100));
       let installed;
       try {
-        installed=await vscode.window.withProgress({location:vscode.ProgressLocation.Notification,title:`发布 ${record.name} ${record.version} → ${target.value==='oc'?'OC':'Assistant'}`},()=>{
+        installed=await vscode.window.withProgress({location:vscode.ProgressLocation.Notification,cancellable:target.value==='oc',title:`发布 ${record.name} ${record.version} → ${target.value==='oc'?'OC':'Assistant'}`},async (progress,cancellation)=>{
           connections.assertCurrent(connectionDirectory,connectionRevision);
-          return target.value==='oc'?publishOC(origin,credentials,built):publishAssistant(destination,built);
+          if(target.value!=='oc')return publishAssistant(destination,built);
+          const controller = new AbortController();
+          const subscription = cancellation.onCancellationRequested(() => controller.abort());
+          let percent = 0;
+          try {
+            if(cancellation.isCancellationRequested)controller.abort();
+            return await publishOC(origin, credentials, built, {signal:controller.signal, onProgress:(sent,total)=>{
+              const next = Math.floor(100 * sent / total);
+              if(next > percent)progress.report({increment:next-percent,message:next===100?'等待 OC 校验回执':next+'%'});
+              percent=next;
+            }});
+          } finally { subscription.dispose(); }
         });
         record.state='published';record.packageId=installed.id;
       } catch(error) {record.state='unconfirmed';record.error=error.message;throw error;}

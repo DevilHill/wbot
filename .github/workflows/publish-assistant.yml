@@ -48,6 +48,7 @@ jobs:
           tests.test_assistant_updates
           tests.test_assistant_releases
           tests.test_assistant_connection
+          tests.test_assistant_oc_integration
           tests.test_assistant_packaging
           tests.test_assistant_qt_updates
           tests.test_assistant_project_hosting

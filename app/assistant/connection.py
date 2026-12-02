@@ -1,15 +1,16 @@
 """持久保存后台设置，由独立执行服务负责绑定、拉取和回报 OC 作业。"""
 from contextlib import contextmanager
+from concurrent.futures import ThreadPoolExecutor, wait
 import logging
 import re
 from pathlib import Path
 import secrets
-import tempfile
 import threading
 import time
 from uuid import uuid4
 
 from .connection_store import ConnectionStore
+from .flow_preparation import FlowPreparation
 from .remote_client import GatewayClient, GatewayError, normalize_server_url
 
 
@@ -17,6 +18,7 @@ ACTIVE_STATES = {'preparing', 'running', 'stopping'}
 TERMINAL_STATES = {'succeeded', 'failed', 'stopped', 'interrupted'}
 BINDING_STATES = {'pending', 'approved', 'rejected', 'revoked'}
 LOG_SYNC_BYTES = 512 * 1024
+POLL_INTERVAL = 2
 
 
 class ConnectionService:
@@ -188,7 +190,7 @@ class ConnectionService:
                     if settings and previous and settings['device_id'] == previous['device_id']:
                         settings['error'] = str(exc)[:1000] or '连接同步失败，请检查后台服务'
                         self.store.save_settings(settings)
-            self._wake.wait(2)
+            self._wake.wait(POLL_INTERVAL)
 
     def synchronize(self):
         with self._operation:
@@ -224,14 +226,14 @@ class ConnectionService:
             if journal and not journal['terminal_reported']:
                 if journal['assistant_job_id'] is None and not journal.get('failure'):
                     if settings['binding_state'] == 'approved':
-                        self._execute(client, journal)
+                        self._execute(client, settings, journal, response)
                     else:
                         journal['failure'] = '设备绑定已撤销或拒绝，未启动本机任务'
                         self.store.save_job(journal)
                 return
             command = response.get('job')
             if command is not None and settings['binding_state'] == 'approved':
-                self._receive_job(client, settings, command)
+                self._receive_job(client, settings, command, response)
 
     def _report_previous_identity(self, settings):
         for journal in self.store.unfinished_jobs():
@@ -248,7 +250,7 @@ class ConnectionService:
                 self.store.save_job(journal)
             break
 
-    def _receive_job(self, client, settings, command):
+    def _receive_job(self, client, settings, command, poll_response=None):
         if (not isinstance(command, dict) or not isinstance(command.get('id'), str)
                 or not command['id'].isalnum() or len(command['id']) > 128
                 or not isinstance(command.get('request_id'), str)
@@ -263,9 +265,9 @@ class ConnectionService:
         elif journal['command'] != command:
             raise ValueError('OC 已领取作业内容发生变化，拒绝重复执行')
         if not journal['terminal_reported']:
-            self._execute(client, journal)
+            self._execute(client, settings, journal, poll_response or {})
 
-    def _execute(self, client, journal):
+    def _execute(self, client, settings, journal, poll_response):
         command = journal['command']
         existing = self.execution.store.job_for_request(command['request_id'])
         if existing is not None:
@@ -276,20 +278,68 @@ class ConnectionService:
             return
         if self._busy() or self._stop.is_set():
             return
+        if poll_response.get('job') != command:
+            journal['failure'] = 'OC 已撤回或更改此作业，未启动本机任务'
+            self.store.save_job(journal)
+            return
+        if not self._prepare_for_execution(client, settings, journal, poll_response):
+            return
         try:
-            with tempfile.TemporaryDirectory(prefix='.oc-download-', dir=self.state_dir) as directory:
-                archive = Path(directory) / 'automation.wbot.zip'
-                client.download(command, archive, self._stop)
-                if self._stop.is_set():
-                    return
-                package = self.execution.install_package(archive)
-                if package['id'] != command['package_id']:
-                    raise ValueError('下载的发布包与 OC 作业不匹配')
-                job = self.execution.submit(package['id'], command['parameters'], command['request_id'])
-                journal['assistant_job_id'] = job['id']
+            job = self.execution.submit(command['package_id'], command['parameters'], command['request_id'])
+            journal['assistant_job_id'] = job['id']
         except (OSError, ValueError, RuntimeError) as exc:
             journal['failure'] = str(exc)[:2000]
         self.store.save_job(journal)
+
+    def _prepare_for_execution(self, client, settings, journal, response):
+        command = journal['command']
+        preparation = FlowPreparation(command)
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix='assistant-oc-prepare') as worker:
+            prepared = worker.submit(preparation.run, client, self.execution)
+            try:
+                return self._monitor_preparation(client, settings, journal, response, preparation, prepared)
+            finally:
+                preparation.cancelled.set()
+
+    def _monitor_preparation(self, client, settings, journal, response, preparation, prepared):
+        command = journal['command']
+        while not self._stop.is_set():
+            done, _ = wait([prepared], timeout=POLL_INTERVAL)
+            if self._stop.is_set():
+                break
+            if preparation.cancelled.is_set():
+                if done:
+                    break
+                # Verification may still be unwinding after OC acknowledged the stop.
+                device = client.request('/api/agent/poll', {'active_job_id': None, 'busy': True})['device']
+                self._save_device(settings, device)
+                continue
+            if done:
+                try:
+                    prepared.result()
+                except (OSError, ValueError, RuntimeError) as exc:
+                    journal['failure'] = str(exc)[:2000]
+                    self.store.save_job(journal)
+                    break
+            body = {'active_job_id': command['id'], 'busy': True}
+            if response.get('supports_preparation_progress') is True:
+                body['prepare_progress'] = preparation.progress()
+            # Poll once even when preparation finishes between heartbeats. A stop
+            # recorded during verification must win before submitting local work.
+            response = client.request('/api/agent/poll', body)
+            self._save_device(settings, response.get('device'))
+            if command['id'] in response.get('stop_job_ids', []):
+                preparation.cancelled.set()
+                self._stop_requested(journal, [command['id']])
+                self._report(client, journal)
+            elif settings['binding_state'] != 'approved' or response.get('job') != command:
+                preparation.cancelled.set()
+                journal['failure'] = 'OC 已撤回此作业或设备授权已变更，未启动本机任务'
+                self.store.save_job(journal)
+                self._report(client, journal)
+            elif done:
+                return not self._stop.is_set()
+        return False
 
     @staticmethod
     def _log_tail(content):
@@ -326,6 +376,11 @@ class ConnectionService:
     def _stop_requested(self, journal, identifiers):
         if not journal or journal['terminal_reported'] or journal['command']['id'] not in identifiers:
             return
+        if not journal['assistant_job_id']:
+            existing = self.execution.store.job_for_request(journal['command']['request_id'])
+            if existing:
+                journal['assistant_job_id'] = existing['id']
+                self.store.save_job(journal)
         if journal['assistant_job_id']:
             self.execution.stop_job(journal['assistant_job_id'])
         else:
